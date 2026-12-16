@@ -719,6 +719,11 @@ export type MachineAvailabilityResult = {
   totalMaintenanceForAvailability: number;
   /** null (nunca NaN/Infinity) quando não há LOADTIME; a UI mostra "—". */
   availabilityPercent: number | null;
+  /**
+   * O MESMO valor, limitado a [0, 100] mas SEM o arredondamento de 2 casas. Existe para
+   * comparar com a meta pelo número completo: 89,996% exibe "90,00%" e está abaixo dela.
+   */
+  availabilityPercentExact: number | null;
 };
 
 /**
@@ -750,14 +755,15 @@ export function calculateMachineG0134Availability(params: MachineAvailabilityInp
 
   const availabilityPercent =
     loadTimeHours > 0 ? ((loadTimeHours - totalMaintenanceForAvailability) / loadTimeHours) * 100 : null;
+  const availabilityPercentExact = availabilityPercent === null ? null : Math.max(0, Math.min(100, availabilityPercent));
 
   return {
     loadTimeHours: round(loadTimeHours),
     maintenanceHours: round(maintenanceHours),
     waitingMaintenanceHours: round(waitingMaintenanceHours),
     totalMaintenanceForAvailability: round(totalMaintenanceForAvailability),
-    availabilityPercent:
-      availabilityPercent === null ? null : Math.round(Math.max(0, Math.min(100, availabilityPercent)) * 100) / 100
+    availabilityPercent: availabilityPercentExact === null ? null : Math.round(availabilityPercentExact * 100) / 100,
+    availabilityPercentExact
   };
 }
 
