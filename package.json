@@ -31,6 +31,8 @@
     "cleanup:pc-factory-legacy": "tsx scripts/remove-invalid-pcfactory-resources.ts",
     "test:availability": "tsx scripts/test-physical-availability.ts",
     "test:pc-factory-weekend": "tsx scripts/test-pcfactory-weekend.ts",
+    "test:pc-factory-annual": "tsx scripts/test-pcfactory-annual-evolution.ts",
+    "validate:pc-factory-annual": "tsx scripts/validate-pcfactory-annual-evolution.ts",
     "validate:pc-factory-weekend": "tsx scripts/validate-pcfactory-weekend.ts",
     "compare:pc-factory-availability": "tsx scripts/compare-pcfactory-availability-methods.ts",
     "validate:pc-factory": "tsx scripts/validate-pcfactory-availability.ts",

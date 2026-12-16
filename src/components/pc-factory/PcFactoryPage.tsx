@@ -48,6 +48,27 @@ const PcFactoryTrendChart = dynamic(() => import("@/components/pc-factory/PcFact
   loading: () => <ChartSkeleton className="xl:col-span-12" />
 });
 
+const PcFactoryAnnualEvolutionChart = dynamic(
+  () => import("@/components/pc-factory/PcFactoryAnnualEvolutionChart").then((m) => m.PcFactoryAnnualEvolutionChart),
+  { ssr: false, loading: () => <ChartSkeleton className="xl:col-span-12" /> }
+);
+
+/** Filtros da página que o gráfico anual NÃO segue (período e recortes de status). */
+function hasAnnualIndependentFilters(filters: AppliedPcFactoryFilters): boolean {
+  return Boolean(
+    filters.startDate ||
+      filters.endDate ||
+      filters.statusNames.length ||
+      filters.categories.length ||
+      filters.onlyMaintenance ||
+      filters.onlyMechanical ||
+      filters.onlyElectrical ||
+      filters.onlyAutomation ||
+      filters.onlyWaiting ||
+      filters.excludeOutOfPlanned
+  );
+}
+
 export type AppliedPcFactoryFilters = {
   startDate: string;
   endDate: string;
@@ -361,11 +382,22 @@ export function PcFactoryPage({ data, appliedFilters, canEditAvailabilityNotes =
               />
             )}
 
-            <PcFactoryTrendChart
-              className="xl:col-span-12"
-              points={data.trend}
-              selectedMachine={appliedFilters.resources.length === 1 ? appliedFilters.resources[0] : null}
-            />
+            {/* Uma máquina no filtro → visão anual dela (jan–dez, DTM G0134 e Manutenção %).
+                Nenhuma ou várias → a série mensal do recorte, como antes. */}
+            {data.annualEvolution ? (
+              <PcFactoryAnnualEvolutionChart
+                className="xl:col-span-12"
+                initial={data.annualEvolution}
+                mode={appliedFilters.mode}
+                pageFiltersActive={hasAnnualIndependentFilters(appliedFilters)}
+              />
+            ) : (
+              <PcFactoryTrendChart
+                className="xl:col-span-12"
+                points={data.trend}
+                selectedMachine={appliedFilters.resources.length === 1 ? appliedFilters.resources[0] : null}
+              />
+            )}
           </section>
 
           <PcFactoryRecordsTable initial={data.records} filters={toTableFilters(appliedFilters)} onSelectResource={openDetails} />

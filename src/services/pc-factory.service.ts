@@ -61,6 +61,17 @@ import {
 import { PC_FACTORY_DEFAULT_MODE } from "@/types/pc-factory";
 import { listAvailabilityNotesForPeriod } from "@/services/pc-factory-availability-notes.service";
 import { calculateWeekendPercentage, pcFactoryMaintenanceWeekendHours } from "@/utils/pc-factory-weekend";
+import {
+  expandPcFactoryResourceNames,
+  matchStoredResourceNames,
+  resolvePcFactoryResource
+} from "@/utils/pc-factory-resource-identity";
+import {
+  buildAnnualEvolution,
+  resolveDefaultAnnualYear,
+  type AnnualMonthInput
+} from "@/utils/pc-factory-annual-evolution";
+import type { PcFactoryAnnualEvolution } from "@/types/pc-factory";
 
 const DEFAULT_PAGE_SIZE = 50;
 
@@ -198,7 +209,9 @@ function periodBounds(params: PcFactoryQueryParams): { start: Date | null; end: 
 function buildWhere(params: PcFactoryQueryParams): Prisma.PcFactoryRecordWhereInput {
   const and: Prisma.PcFactoryRecordWhereInput[] = [];
 
-  if (params.resources?.length) and.push({ resourceName: { in: params.resources } });
+  // A máquina é resolvida pela identidade validada: "MF01-G07" traz também o histórico
+  // gravado como "Multifio 01 - Gasp" (o G0015 trocou o nome pelo código em out/2026).
+  if (params.resources?.length) and.push({ resourceName: { in: expandPcFactoryResourceNames(params.resources) } });
   if (params.productionLines?.length) and.push({ productionLine: { in: params.productionLines } });
   if (params.groupPortals?.length) and.push({ groupPortal: { in: params.groupPortals } });
   if (params.sectors?.length) and.push({ sector: { in: params.sectors } });
@@ -331,6 +344,27 @@ function metricHours(record: { realDurationHours: number | null; durationHours: 
   return Number.isFinite(base) && base > 0 ? base : 0;
 }
 
+/** Campos de AnalyticsRecord — a mesma projeção para toda agregação por horas. */
+const ANALYTICS_RECORD_SELECT = {
+  resourceName: true,
+  resourceCode: true,
+  productionLine: true,
+  groupPortal: true,
+  sector: true,
+  statusRaw: true,
+  statusKey: true,
+  statusColorHex: true,
+  statusCode: true,
+  statusCategory: true,
+  managementGroup: true,
+  availabilityBucket: true,
+  classificationRef: true,
+  durationHours: true,
+  realDurationHours: true,
+  startDateTime: true,
+  endDateTime: true
+} satisfies Prisma.PcFactoryRecordSelect;
+
 // `cache` deduplica a carga de registros filtrados no MESMO render — o orquestrador
 // cria UM objeto `params` e o repassa a todas as sub-funções.
 const loadRecords = cache(async (params: PcFactoryQueryParams): Promise<AnalyticsRecord[]> => {
@@ -338,25 +372,7 @@ const loadRecords = cache(async (params: PcFactoryQueryParams): Promise<Analytic
     // Funil ÚNICO da agregação por horas: o filtro de duração mensurável entra aqui e
     // vale para KPIs, tendência, confiabilidade, rankings, composição e qualidade.
     where: { AND: [buildWhere(params), MEASURABLE_DURATION] },
-    select: {
-      resourceName: true,
-      resourceCode: true,
-      productionLine: true,
-      groupPortal: true,
-      sector: true,
-      statusRaw: true,
-      statusKey: true,
-      statusColorHex: true,
-      statusCode: true,
-      statusCategory: true,
-      managementGroup: true,
-      availabilityBucket: true,
-      classificationRef: true,
-      durationHours: true,
-      realDurationHours: true,
-      startDateTime: true,
-      endDateTime: true
-    }
+    select: ANALYTICS_RECORD_SELECT
   });
 
   const bounds = periodBounds(params);
@@ -1590,6 +1606,173 @@ export async function getPcFactoryTrend(params: PcFactoryQueryParams): Promise<P
 }
 
 /* ------------------------------------------------------------------ */
+/* 5a. Evolução ANUAL de uma máquina (DTM G0134 + Manutenção %)        */
+/* ------------------------------------------------------------------ */
+
+export type PcFactoryAnnualEvolutionParams = {
+  /** Código ou nome da máquina — resolvido pelo cadastro de aliases validados. */
+  resource: string;
+  /** Ano pedido; ausente = ano do filtro de período ou o mais recente com dados. */
+  year?: number;
+  startDate?: string;
+  endDate?: string;
+  mode?: PcFactoryCalculationMode;
+};
+
+/** Nomes gravados na base — 76 linhas, uma consulta por render. */
+const loadStoredResourceNames = cache(async (): Promise<string[]> => {
+  const rows = await prisma.pcFactoryRecord.groupBy({ by: ["resourceName"] });
+  return rows.map((row) => row.resourceName);
+});
+
+/**
+ * Chave de EVENTO, independente do nome da máquina: o mesmo apontamento importado uma vez
+ * como "Multifio 01 - Gasp" e outra como "MF01-G07" tem fingerprints diferentes (o nome
+ * entra nela), mas o mesmo início, término, status e duração. Só é usada ENTRE nomes
+ * diferentes da mesma máquina — dentro de um nome a fingerprint única já deduplica.
+ */
+function crossNameEventKey(record: AnalyticsRecord): string {
+  return [
+    record.startDateTime?.toISOString() ?? "",
+    record.endDateTime?.toISOString() ?? "",
+    record.statusCode ?? record.statusRaw ?? "",
+    record.durationHours
+  ].join("|");
+}
+
+/**
+ * EVOLUÇÃO ANUAL DE UMA MÁQUINA — sempre jan→dez do ano escolhido.
+ *
+ * Deliberadamente IGNORA o filtro de período e os filtros de status/classificação/
+ * toggles da página: a DTM precisa de TODOS os eventos da máquina para compor o Tempo
+ * Operacional, e "Só mecânica" eliminaria a produção do denominador. O período só escolhe
+ * o ano padrão. O modo de apuração é o da tela (G0134 oficial: evento inteiro no mês em
+ * que começou; intervalo real: rateado entre os meses que atravessa).
+ *
+ * Duas consultas em lote (extensão de anos + registros do ano) e agregação em memória;
+ * nenhuma consulta por mês. Ao navegador vão só os 12 pontos agregados.
+ *
+ * As horas de cada mês saem de `buildMachineAvailabilityMetrics` — a MESMA conta da
+ * tabela de confiabilidade (TO = Carga − Setup, TM sem o Aguardando, Ag separado).
+ */
+export async function getPcFactoryAnnualEvolution(params: PcFactoryAnnualEvolutionParams): Promise<PcFactoryAnnualEvolution> {
+  const resolved = resolvePcFactoryResource(params.resource);
+  const stored = matchStoredResourceNames(resolved, await loadStoredResourceNames());
+  const names = stored.length ? stored : resolved.names;
+  const mode = resolveMode({ mode: params.mode });
+
+  const extent = await prisma.pcFactoryRecord.aggregate({
+    where: { resourceName: { in: names } },
+    _min: { startDateTime: true },
+    _max: { startDateTime: true }
+  });
+  const firstYear = extent._min.startDateTime?.getUTCFullYear();
+  const lastYear = extent._max.startDateTime?.getUTCFullYear();
+  const availableYears: number[] = [];
+  if (firstYear && lastYear) for (let year = lastYear; year >= firstYear; year -= 1) availableYears.push(year);
+
+  const requested = params.year && Number.isInteger(params.year) ? params.year : null;
+  const year = requested ?? resolveDefaultAnnualYear(availableYears, params);
+
+  const yearStart = new Date(Date.UTC(year, 0, 1));
+  const nextYearStart = new Date(Date.UTC(year + 1, 0, 1));
+  // Intervalo real precisa também do evento que começou em dezembro anterior e invadiu
+  // janeiro; o G0134 atribui o evento todo ao mês de início, então basta o início no ano.
+  const periodWhere: Prisma.PcFactoryRecordWhereInput =
+    mode === "G0134_OFICIAL"
+      ? { startDateTime: { gte: yearStart, lt: nextYearStart } }
+      : {
+          startDateTime: { lt: nextYearStart },
+          OR: [{ endDateTime: { gt: yearStart } }, { endDateTime: null, startDateTime: { gte: yearStart } }]
+        };
+
+  const rows = await prisma.pcFactoryRecord.findMany({
+    where: { AND: [{ resourceName: { in: names } }, periodWhere] },
+    select: ANALYTICS_RECORD_SELECT,
+    orderBy: [{ startDateTime: "asc" }, { resourceName: "asc" }]
+  });
+
+  // Mesmo evento sob dois nomes da máquina: conta uma vez.
+  const seen = new Map<string, string>();
+  let duplicatesIgnored = 0;
+  const records: AnalyticsRecord[] = [];
+  for (const row of rows) {
+    const key = crossNameEventKey(row);
+    const owner = seen.get(key);
+    if (owner !== undefined && owner !== row.resourceName) {
+      duplicatesIgnored += 1;
+      continue;
+    }
+    if (owner === undefined) seen.set(key, row.resourceName);
+    records.push(row);
+  }
+
+  const counts = new Map<number, { records: number; openRecords: number }>();
+  const closedByMonth = new Map<number, AnalyticsRecord[]>();
+  const pushClosed = (month: number, record: AnalyticsRecord) => {
+    const list = closedByMonth.get(month);
+    if (list) list.push(record);
+    else closedByMonth.set(month, [record]);
+  };
+
+  for (const record of records) {
+    const start = record.startDateTime;
+    if (!start) continue;
+    // Contagem de eventos pelo mês de INÍCIO (o que começou em dezembro anterior não conta).
+    if (start.getUTCFullYear() === year) {
+      const month = start.getUTCMonth() + 1;
+      const count = counts.get(month) ?? { records: 0, openRecords: 0 };
+      count.records += 1;
+      if (!record.endDateTime) count.openRecords += 1;
+      counts.set(month, count);
+    }
+    // Sem término: fora das somas de horas (mesma regra de MEASURABLE_DURATION).
+    if (!record.endDateTime) continue;
+
+    if (mode === "G0134_OFICIAL") {
+      pushClosed(start.getUTCMonth() + 1, record);
+      continue;
+    }
+    for (const segment of splitPcFactoryRecordByMonth(record)) {
+      const [segmentYear, segmentMonth] = segment.monthKey.split("-").map(Number);
+      if (segmentYear !== year) continue;
+      pushClosed(segmentMonth, segment.hours === record.durationHours ? record : { ...record, durationHours: segment.hours });
+    }
+  }
+
+  const inputs: AnnualMonthInput[] = [];
+  for (let month = 1; month <= 12; month += 1) {
+    const count = counts.get(month);
+    const closed = closedByMonth.get(month) ?? [];
+    if (!count && closed.length === 0) continue;
+    // Período-calendário irrelevante aqui: só as parcelas G0134 da métrica são lidas.
+    const metrics = buildMachineAvailabilityMetrics(closed, 0);
+    inputs.push({
+      month,
+      records: count?.records ?? closed.length,
+      openRecords: count?.openRecords ?? 0,
+      toHours: metrics.loadTimeHours,
+      tmHours: metrics.maintenanceHours,
+      agHours: metrics.waitingMaintenanceHours,
+      repairEvents: metrics.failureRepairEvents,
+      waitingEvents: metrics.waitingEvents
+    });
+  }
+
+  const { months, summary } = buildAnnualEvolution(year, inputs);
+
+  return {
+    resource: { key: resolved.key, code: resolved.code, description: resolved.description, label: resolved.label, names },
+    year,
+    availableYears,
+    mode,
+    months,
+    summary,
+    duplicatesIgnored
+  };
+}
+
+/* ------------------------------------------------------------------ */
 /* 5b. Pareto de causas raiz de manutenção                            */
 /* ------------------------------------------------------------------ */
 
@@ -1987,10 +2170,12 @@ export async function getPcFactoryFilterOptions(params: PcFactoryQueryParams = {
   const rotulos = labelMachineNames(resources.map((row) => row.resourceName));
 
   return {
-    resources: optionsFromGroups(resources, "resourceName").map((option) => ({
-      ...option,
-      label: rotulos.get(option.value) ?? option.label
-    })),
+    resources: mergeResourceOptionsByIdentity(
+      optionsFromGroups(resources, "resourceName").map((option) => ({
+        ...option,
+        label: rotulos.get(option.value) ?? option.label
+      }))
+    ),
     productionLines: optionsFromGroups(lines, "productionLine"),
     groupPortals: optionsFromGroups(groups, "groupPortal"),
     sectors: optionsFromGroups(sectors, "sector"),
@@ -2008,6 +2193,26 @@ export async function getPcFactoryFilterOptions(params: PcFactoryQueryParams = {
   };
 }
 
+/**
+ * Uma opção por MÁQUINA, não por nome gravado: "MF01-G07" e "Multifio 01 - Gasp" viram
+ * uma só, com valor = código e rótulo "MF01-G07 · Multifio 01 - Gasp". Só une o que está
+ * no cadastro de aliases validados; os demais nomes passam intactos.
+ */
+function mergeResourceOptionsByIdentity(options: FilterOptionRow[]): FilterOptionRow[] {
+  const merged = new Map<string, FilterOptionRow>();
+  for (const option of options) {
+    const resolved = resolvePcFactoryResource(option.value);
+    const value = resolved.code ?? option.value;
+    const label = resolved.code ? resolved.label : option.label;
+    const existing = merged.get(value);
+    if (existing) existing.count = (existing.count ?? 0) + (option.count ?? 0);
+    else merged.set(value, { ...option, value, label });
+  }
+  return Array.from(merged.values()).sort((a, b) => a.label.localeCompare(b.label, "pt-BR"));
+}
+
+type FilterOptionRow = PcFactoryFilterOptions["resources"][number];
+
 /** `_count` do groupBy vem como número ou como { _all }. */
 function readGroupCount(count: number | { _all: number }): number {
   return typeof count === "number" ? count : count._all;
@@ -2023,7 +2228,8 @@ async function buildFilterAudit(
   reliabilityRows: number
 ): Promise<PcFactoryFilterAudit> {
   const naBase = await prisma.pcFactoryRecord.groupBy({ by: ["resourceName"], _count: true });
-  const resourcesInDatabase = naBase.length;
+  // Máquinas, não nomes gravados — a mesma unidade das opções do filtro.
+  const resourcesInDatabase = new Set(naBase.map((row) => resolvePcFactoryResource(row.resourceName).key)).size;
   const resourcesInPeriod = options.resources.length;
 
   return {
@@ -2086,6 +2292,21 @@ async function loadPcFactoryPageData(params: PcFactoryQueryParams): Promise<PcFa
   const reliabilityByMachine = buildReliabilityByMachine(records, period.hours);
   const filterAudit = await buildFilterAudit(params, filterOptions, reliabilityByMachine.length);
 
+  // Com UMA máquina no filtro, o gráfico de evolução vira a visão anual dela. Falha aqui
+  // não derruba a aba: o gráfico cai na série mensal de sempre.
+  const annualEvolution =
+    params.resources?.length === 1
+      ? await getPcFactoryAnnualEvolution({
+          resource: params.resources[0],
+          startDate: params.startDate,
+          endDate: params.endDate,
+          mode: params.mode
+        }).catch((error) => {
+          console.error("Falha ao montar a evolução anual da máquina. Exibindo a série mensal.", error);
+          return null;
+        })
+      : null;
+
   // Justificativas GERENCIAIS da janela atual. Carregadas DEPOIS de tudo que é
   // cálculo e sem participar de nada acima: se esta consulta falhasse, os números
   // da tela seriam exatamente os mesmos. Chave = janela resolvida, então trocar
@@ -2128,6 +2349,7 @@ async function loadPcFactoryPageData(params: PcFactoryQueryParams): Promise<PcFa
     productionLines,
     groupSummary,
     trend,
+    annualEvolution,
     rootCausePareto,
     records: records_,
     filterOptions,
@@ -2347,6 +2569,7 @@ function emptyPageData(
     productionLines: [],
     groupSummary: [],
     trend: [],
+    annualEvolution: null,
     rootCausePareto: [],
     records: { data: [], total: 0, page: 1, pageSize: DEFAULT_PAGE_SIZE, totalPages: 1 },
     filterOptions: {

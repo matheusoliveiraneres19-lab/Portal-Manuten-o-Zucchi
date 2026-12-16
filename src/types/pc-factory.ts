@@ -3,6 +3,7 @@ import type { PcFactoryManagementGroup } from "@/utils/pc-factory-normalizer";
 import type { FilterOption } from "@/utils/filter-options";
 import type { PageDataSource } from "@/types/page-data";
 import type { PcFactoryAvailabilityNoteDTO } from "@/types/pc-factory-availability-note";
+import type { AnnualMonthPoint, AnnualSummary } from "@/utils/pc-factory-annual-evolution";
 
 export type { PcFactoryStatusCategory };
 export type { PcFactoryManagementGroup };
@@ -389,6 +390,31 @@ export type PcFactoryTrendPoint = {
   availabilityPercent: number | null;
 };
 
+/** Máquina do gráfico anual, já resolvida pelo cadastro de aliases validados. */
+export type PcFactoryAnnualResource = {
+  /** Valor do filtro: o código quando validado, senão o nome gravado. */
+  key: string;
+  code: string | null;
+  description: string | null;
+  label: string;
+  /** Todos os resourceName do banco que compõem a série. */
+  names: string[];
+};
+
+/** Dados AGREGADOS do gráfico anual — nenhum registro detalhado vai ao navegador. */
+export type PcFactoryAnnualEvolution = {
+  resource: PcFactoryAnnualResource;
+  year: number;
+  /** Anos com registro da máquina, do mais recente ao mais antigo. */
+  availableYears: number[];
+  mode: PcFactoryCalculationMode;
+  /** Sempre 12 pontos, janeiro a dezembro. */
+  months: AnnualMonthPoint[];
+  summary: AnnualSummary;
+  /** Eventos idênticos gravados sob dois nomes da mesma máquina, contados uma vez. */
+  duplicatesIgnored: number;
+};
+
 export type PcFactoryRecordRow = {
   id: string;
   resourceName: string;
@@ -595,6 +621,12 @@ export type PcFactoryPageData = {
   productionLines: PcFactoryProductionLineRow[];
   groupSummary: PcFactoryGroupRow[];
   trend: PcFactoryTrendPoint[];
+  /**
+   * Evolução ANUAL (jan–dez) da máquina, quando exatamente UMA está selecionada; null
+   * caso contrário. Independe do filtro de período e dos filtros de status — ver
+   * getPcFactoryAnnualEvolution.
+   */
+  annualEvolution: PcFactoryAnnualEvolution | null;
   /** Pareto das causas raiz de manutenção (80/20). */
   rootCausePareto: PcFactoryRootCauseSlice[];
   records: PcFactoryRecordsResult;
